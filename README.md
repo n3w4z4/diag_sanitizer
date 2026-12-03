@@ -4,7 +4,7 @@ A lightweight Python wrapper around [SOC Prime's LogTotal Sanitizer](https://git
 
 The tool replaces sensitive infrastructure identifiers and credentials while retaining useful troubleshooting context. It supports individual diagnostics and batches from distributed Splunk environments, with optional Ansible inventory and index name discovery.
 
-> **Status:** Prototype (v0.10). Wrapper tests use a mock sanitizer; compatibility with the actual upstream CLI must be validated before production use. Review all sanitized data before external release.
+> **Status:** Prototype (v0.11). Wrapper tests use a mock sanitizer; compatibility with the actual upstream CLI must be validated before production use. Review all sanitized data before external release.
 
 ## Features
 
@@ -342,3 +342,82 @@ The wrapper's local tests cover archive processing, filtering, discovery, progre
 ## Acknowledgments
 
 The sanitization engine is provided by [SOC Prime LogTotal Sanitizer](https://github.com/socprime/logtotal-sanitizer). This project is an independent Splunk-specific orchestration wrapper, not an official SOC Prime or Splunk product.
+
+
+## v0.11: private policy audit and custom expressions
+
+Existing configuration and offline installer remain compatible. Automatic domain discovery
+remains opt-in (`inventory_discover_domains: true`). Selected hostname/domain variables now
+accept nested lists and dictionaries of literal strings; arbitrary inventory variables and URLs
+are not scanned automatically. Domain regexes accept a terminal DNS dot. Single-label suffixes
+are not automatically promoted into domain rules.
+
+### Custom rules
+
+Add to `config.json` (JSON requires doubled backslashes):
+
+```json
+{
+  "custom_rules": [
+    {
+      "id": "employeeIdentifiers",
+      "label": "Employee IDs",
+      "description": "Internal identifier format",
+      "mode": "pseudo",
+      "token": "EMPLOYEE",
+      "patterns": ["\\bEMP[0-9]{6}\\b"]
+    }
+  ]
+}
+```
+
+Rules are appended to generated DNS rules and passed to the existing `--rules-file` interface,
+including when there are no domains. IDs must be unique, tokens uppercase letters, and mode
+`pseudo`. Node validates JavaScript regex syntax before archive processing. Avoid expensive
+backtracking patterns and zero-length matches. Matching precedence is controlled by upstream.
+
+### Inspect discovery without processing archives
+
+```bash
+python3 sanitize_diag.py --dry-run --config config.json \
+  --key-file anonymization.key --cli ./node_modules/.bin/logtotal-sanitize \
+  --inventory-json inventory-export.json \
+  --show-discovered-domains --show-rules \
+  --discovery-report discovery.private.json
+```
+
+This resolves the same policy as a normal run and requires the local CLI and key. The private
+report includes domain candidates, exclusion/coverage reasons, source variables, configured and
+effective domains, literal terms, index names and generated custom rules. Display flags print
+sensitive values to your terminal. Do not use in shared logs.
+
+### Audit and verification during sanitization
+
+```bash
+python3 sanitize_diag.py original.tar.gz sanitized.tar.gz \
+  --config config.json --key-file anonymization.key \
+  --cli ./node_modules/.bin/logtotal-sanitize \
+  --inventory-json inventory-export.json \
+  --discovery-report discovery.private.json --redaction-report --verify --fail-on-residual
+```
+
+- `--redaction-report`: per-archive `*.redactions.private.json` contains actual content mappings
+  if the upstream CLI JSON supplies `replacements` entries with `ruleId`, `original`, `replacement`,
+  and `count`. Mapping availability is reported explicitly. Independent before/after counts of known
+  literals and custom expressions cover successfully included content and final archive paths;
+  a net reduction is not proof of a specific replacement. Counts may overlap across rules.
+- `--verify`: per-archive `*.verification.private.json` lists residual known literals and custom
+  regex matches, counts and original member paths. Ordinary report includes aggregate counts only
+  for this audit. `--fail-on-residual` implies verification and blocks publication of the affected
+  archive if any residual is found; earlier batch outputs may remain. Without strict mode,
+  residuals are reported but the archive is still published and paths may themselves be sensitive.
+- Reports are local-only, created exclusively with mode 0600. Never send private reports, inventory
+  exports or keys to Support. Existing output paths are not overwritten. Use a fresh path for each run.
+
+Verification is limited to known literals (case-sensitive, including discovered case variants)
+ and configured/generated expressions, not all native detections, encodings or unknown secrets.
+It excludes omitted members. The audit uses additional Node subprocesses and independent scans,
+which can materially increase runtime for large inventories and files. Audit subprocesses use the
+configured timeout (1800 seconds if sanitizer timeouts are disabled); audit failure aborts publication.
+The ordinary report and archive still require manual review, even when no known residuals are found.
+The upstream package is not bundled; integration against your exact installed release is required.
