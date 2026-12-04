@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline Splunk archive orchestration; all replacements delegated to LogTotal."""
-import argparse, collections, gzip, io, ipaddress, json, os, re, shutil, subprocess, tarfile, tempfile, time, sys, threading
+import argparse, collections, gzip, io, ipaddress, json, os, re, shutil, subprocess, tarfile, tempfile, time, sys, threading, traceback
 from pathlib import Path, PurePosixPath
+from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_EXTENSIONS = ['.log', '.conf']
 
@@ -70,7 +71,7 @@ def inventory_terms(data, cfg, details=None):
     names = set(hv)
     for k,v in data.items():
         if k != '_meta' and isinstance(v,dict): names.update(v.get('hosts', []))
-    if not names: raise ValueError('Empty inventory')
+    if not names: raise SafeError('Empty inventory')
     terms = set()
     domains = set()
     sources = collections.defaultdict(set)
@@ -128,7 +129,7 @@ def index_terms(paths, exclusions=()):
     if not isinstance(exclusions, (list, tuple, set, frozenset)) or not all(
         isinstance(x, str) and re.fullmatch(r'[a-z0-9_-]+', x) for x in exclusions
     ):
-        raise ValueError('Invalid index_exclusions')
+        raise SafeError('Invalid index_exclusions')
     excluded = DEFAULT_INDEX_EXCLUSIONS | set(exclusions)
     terms = set()
     for path in paths:
@@ -141,14 +142,14 @@ def index_terms(paths, exclusions=()):
                 if name != 'default' and not name.startswith(('_', '-')) and name not in excluded:
                     terms.add(name)
         if not found:
-            raise ValueError('Index configuration contains no recognized stanzas')
+            raise SafeError('Index configuration contains no recognized stanzas')
     return terms
 
 def domain_patterns(domains):
     result=[]
     for d in domains:
         d=d.lower().rstrip('.')
-        if not re.fullmatch(r'[a-z0-9_-]+(?:\.[a-z0-9_-]+)+',d): raise ValueError('Invalid DNS suffix')
+        if not re.fullmatch(r'[a-z0-9_-]+(?:\.[a-z0-9_-]+)+',d): raise SafeError('Invalid DNS suffix')
         result.append(r'(?<![\w.-])(?:[a-zA-Z0-9_-]+\.)*'+''.join('['+c.lower()+c.upper()+']' if c.isalpha() else re.escape(c) for c in d)+r'\.?(?![\w.-])')
     return result
 
@@ -169,17 +170,19 @@ def allowed_file(name, extensions):
 
 def run(args):
     with Progress(getattr(args, 'progress_interval', 10), getattr(args, 'quiet', False)) as progress:
-        return process(args, progress)
+        try: return process(args, progress)
+        finally: args.last_stage=progress.stage
 
 def process(args, progress):
     progress.update('Validating input, key and configuration', True)
     os.umask(0o077)
     dry=getattr(args,'dry_run',False)
     jobs, batch_report = ([],None) if dry else plan_jobs(args)
+    progress.update('Reading anonymization key', True)
     key = Path(args.key_file).resolve()
     key_bytes = key.read_bytes()
     if not re.fullmatch(rb'[0-9a-fA-F]{64}', key_bytes.strip()):
-        raise ValueError('Key must contain 64 hex characters')
+        raise SafeError('Key must contain 64 hex characters')
     # Snapshot key and resolved policy once for the entire run.
     with tempfile.TemporaryDirectory(prefix='.diag-policy-', dir=None if dry else jobs[0][1].parent) as td:
         policy = prepare(args, progress, Path(td), key_bytes)
@@ -218,13 +221,13 @@ def plan_jobs(args):
     if batch_inputs or input_dir:
         if input_dir:
             directory = Path(input_dir).resolve(strict=True)
-            if not directory.is_dir(): raise ValueError('Input directory required')
+            if not directory.is_dir(): raise SafeError('Input directory required')
             sources = sorted(p for p in directory.iterdir() if p.is_file() and p.name.endswith(('.tar.gz', '.tgz')))
         else:
             sources = [Path(p) for p in batch_inputs]
-        if not sources: raise ValueError('No input archives')
+        if not sources: raise SafeError('No input archives')
         destination = Path(args.output_dir).resolve()
-        if input_dir and destination == directory: raise ValueError('Input and output directories must differ')
+        if input_dir and destination == directory: raise SafeError('Input and output directories must differ')
         jobs = [(p.resolve(strict=True), destination / f'diag-{i:04d}.tar.gz') for i,p in enumerate(sources,1)]
         batch_report = destination / 'batch-report.json'
     else:
@@ -232,7 +235,7 @@ def plan_jobs(args):
         batch_report = None
     sources = [src for src,_ in jobs]
     if len(set(sources)) != len(sources) or not all(p.is_file() for p in sources):
-        raise ValueError('Input archives must be distinct regular files')
+        raise SafeError('Input archives must be distinct regular files')
     protected = set(sources) | {Path(args.key_file).resolve()}
     for value in [getattr(args,'config',None),getattr(args,'inventory_json',None),*getattr(args,'indexes_conf',[]),*getattr(args,'inventory',[])]:
         if value: protected.add(Path(value).resolve())
@@ -240,7 +243,7 @@ def plan_jobs(args):
     if batch_report: outputs.append(batch_report)
     if getattr(args,'discovery_report',None): outputs.append(Path(args.discovery_report))
     if len({p.resolve() for p in outputs}) != len(outputs) or any(p.exists() or p.is_symlink() or p.resolve() in protected for p in outputs):
-        raise ValueError('Outputs must be new and distinct')
+        raise SafeError('Outputs must be new and distinct')
     if batch_report: batch_report.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     return jobs, batch_report
 
@@ -265,24 +268,62 @@ def private_json(path, data):
     with os.fdopen(fd,'w') as f: json.dump({'internal_only':True,**data},f,indent=2)
 
 
+class SafeError(ValueError):
+    """Message contains only fixed labels, numeric positions and safe metadata."""
+
+
 def validate_custom_rules(rules):
-    if not isinstance(rules,list): raise ValueError('custom_rules must be a list')
+    if not isinstance(rules, list): raise SafeError('custom_rules: expected a list')
     seen=set(RULES)|{'internalDomains','sensitive_terms'}
-    for rule in rules:
-        if not isinstance(rule,dict) or set(rule)-{'id','label','description','mode','token','patterns'}: raise ValueError('Invalid custom rule')
-        if not isinstance(rule.get('id'),str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*',rule['id']) or rule['id'] in seen: raise ValueError('Invalid or duplicate rule id')
+    for i, rule in enumerate(rules):
+        path=f'custom_rules[{i}]'
+        if not isinstance(rule,dict): raise SafeError(f'{path}: expected an object')
+        if set(rule)-{'id','label','description','mode','token','patterns'}: raise SafeError(f'{path}: unknown attribute')
+        if not isinstance(rule.get('id'),str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*',rule['id']): raise SafeError(f'{path}.id: expected a letter followed by letters, digits or underscores')
+        if rule['id'] in seen: raise SafeError(f'{path}.id: duplicate or reserved ID')
         seen.add(rule['id'])
-        if rule.get('mode')!='pseudo' or not isinstance(rule.get('token'),str) or not re.fullmatch(r'[A-Z]+',rule['token']): raise ValueError('Custom rules require pseudo mode and uppercase alphabetic token')
-        if not all(isinstance(rule.get(k),str) for k in ('label','description')): raise ValueError('Missing rule metadata')
-        if not isinstance(rule.get('patterns'),list) or not rule['patterns'] or not all(isinstance(x,str) and x for x in rule['patterns']): raise ValueError('Invalid patterns')
+        if rule.get('mode')!='pseudo': raise SafeError(f'{path}.mode: expected pseudo')
+        if not isinstance(rule.get('token'),str) or not re.fullmatch(r'[A-Z]+',rule['token']): raise SafeError(f'{path}.token: expected uppercase ASCII letters only')
+        for k in ('label','description'):
+            if not isinstance(rule.get(k),str): raise SafeError(f'{path}.{k}: expected a string')
+        if not isinstance(rule.get('patterns'),list) or not rule['patterns']: raise SafeError(f'{path}.patterns: expected a nonempty list')
+        for j, pattern in enumerate(rule['patterns']):
+            if not isinstance(pattern,str) or not pattern: raise SafeError(f'{path}.patterns[{j}]: expected a nonempty string')
     return rules
+
+
+def load_config(path):
+    try:
+        cfg=json.loads(Path(path).read_text(encoding='utf-8-sig')) if path else {}
+    except json.JSONDecodeError as e:
+        raise SafeError(f'Configuration JSON: {e.msg} (line {e.lineno}, column {e.colno})') from e
+    except UnicodeError as e:
+        raise SafeError('Configuration: expected UTF-8 encoding') from e
+    except OSError as e:
+        raise SafeError(f'Configuration: cannot read file (errno {e.errno})') from e
+    if not isinstance(cfg,dict): raise SafeError('Configuration: expected a JSON object')
+    for k in ('aggressive','inventory_discover_domains'):
+        if k in cfg and not isinstance(cfg[k],bool): raise SafeError(f'{k}: expected JSON boolean true or false')
+    for k in ('rules','sensitive_terms','domains','inventory_hostname_vars','inventory_domain_vars','inventory_domain_exclusions','include_extensions','index_exclusions'):
+        if k not in cfg: continue
+        v=cfg[k]
+        if not isinstance(v,list): raise SafeError(f'{k}: expected a list of strings')
+        if k in ('rules','include_extensions') and not v: raise SafeError(f'{k}: expected a nonempty list')
+        for i,x in enumerate(v):
+            if not isinstance(x,str) or not x or '\n' in x or '\r' in x: raise SafeError(f'{k}[{i}]: expected a nonempty single-line string')
+            if k=='include_extensions' and not re.fullmatch(r'\.[a-zA-Z0-9]+',x): raise SafeError(f'{k}[{i}]: expected a file extension beginning with a dot')
+            if k=='index_exclusions' and not re.fullmatch(r'[a-z0-9_-]+',x): raise SafeError(f'{k}[{i}]: invalid index name')
+            if k=='domains' and not re.fullmatch(r'[a-z0-9_-]+(?:\.[a-z0-9_-]+)+',x.lower().rstrip('.')): raise SafeError(f'{k}[{i}]: expected a DNS suffix with at least two labels')
+    validate_custom_rules(cfg.get('custom_rules',[]))
+    return cfg
 
 
 def prepare(args, progress, tmp, key_bytes):
     key=tmp/'key'; key.write_bytes(key_bytes)
-    cfg=json.loads(Path(args.config).read_text()) if args.config else {}
+    progress.update('Loading configuration', True)
+    cfg=load_config(args.config)
     extensions=cfg.get('include_extensions', DEFAULT_EXTENSIONS)
-    if not isinstance(extensions,list) or not extensions or not all(isinstance(x,str) and re.fullmatch(r'\.[a-zA-Z0-9]+',x) for x in extensions): raise ValueError('Invalid include_extensions')
+    if not isinstance(extensions,list) or not extensions or not all(isinstance(x,str) and re.fullmatch(r'\.[a-zA-Z0-9]+',x) for x in extensions): raise SafeError('Invalid include_extensions')
     extensions={x.lower() for x in extensions}
     terms=set(cfg.get('sensitive_terms',[])); discovered=set(); details={'domain_candidates':[], 'inventory_term_sources':{}}
     if args.inventory or args.inventory_json:
@@ -293,7 +334,7 @@ def prepare(args, progress, tmp, key_bytes):
             for i in args.inventory: cmd+=['-i',i]
             for v in args.vault_id: cmd+=['--vault-id',v]
             r=subprocess.run(cmd,capture_output=True,timeout=120,check=True)
-            if r.stderr.strip(): raise ValueError('Inventory emitted diagnostics')
+            if r.stderr.strip(): raise SafeError('Inventory emitted diagnostics')
             data=json.loads(r.stdout)
         imported, discovered=inventory_terms(data,cfg,details); terms.update(imported)
     inventory_count = len(terms)
@@ -308,10 +349,10 @@ def prepare(args, progress, tmp, key_bytes):
     effective=sorted(set(configured)|discovered)
     patterns=domain_patterns(effective)
     rules=cfg.get('rules',RULES)
-    if not isinstance(rules,list) or not rules or not all(isinstance(x,str) for x in rules): raise ValueError('Invalid rule list')
-    if not all(isinstance(x,str) and x and '\n' not in x and '\r' not in x for x in terms): raise ValueError('Invalid sensitive literal')
+    if not isinstance(rules,list) or not rules or not all(isinstance(x,str) for x in rules): raise SafeError('Invalid rule list')
+    if not all(isinstance(x,str) and x and '\n' not in x and '\r' not in x for x in terms): raise SafeError('Invalid sensitive literal')
     cli=shutil.which(args.cli)
-    if not cli: raise ValueError('Install local logtotal-sanitize CLI first')
+    if not cli: raise SafeError('Local sanitizer CLI not found or not executable; check --cli')
     extra=tmp/'terms.txt'; custom=tmp/'rules.json'
     extra.write_text('\n'.join(sorted(terms,key=lambda s:(-len(s),s)))+'\n' if terms else '')
     custom_rules=([{'id':'internalDomains','label':'Internal DNS','description':'Configured DNS suffixes','mode':'pseudo','token':'HOST','patterns':patterns}] if patterns else [])+validate_custom_rules(cfg.get('custom_rules',[]))
@@ -321,7 +362,18 @@ def prepare(args, progress, tmp, key_bytes):
     audit_command=['node',str(Path(__file__).with_name('audit.js')),str(audit_policy)]
     auditing=getattr(args,'redaction_report',False) or getattr(args,'verify',False)
     if custom_rules or auditing:
-        subprocess.run(audit_command,check=True,capture_output=True,timeout=30)
+        progress.update('Validating JavaScript regex rules', True)
+        try:
+            subprocess.run(audit_command,check=True,capture_output=True,timeout=30)
+        except FileNotFoundError as e:
+            raise SafeError('Node.js executable not found in PATH') from e
+        except subprocess.CalledProcessError as e:
+            m=re.search(rb'^RULE_ERROR (\d+) (\d+) (syntax|empty)$',e.stderr or b'',re.M)
+            if m:
+                i,j=int(m[1]),int(m[2]); reason='invalid JavaScript regex syntax' if m[3]==b'syntax' else 'regex matches an empty string'
+                label=f'custom_rules[{i-int(bool(patterns))}]' if i>=int(bool(patterns)) else 'generated domain rule'
+                raise SafeError(f'{label}.patterns[{j}]: {reason}') from e
+            raise SafeError(f'JavaScript rule validation failed (exit code {e.returncode})') from e
     discovery={**details,'discovered_domains':sorted(discovered),'configured_domains':configured,'effective_domains':effective,'excluded_domains':cfg.get('inventory_domain_exclusions',[]),'sensitive_terms':sorted(terms),'index_terms':sorted(indexes),'custom_rules':custom_rules}
     base=[cli,'--key-file',str(key),'--key-encoding','hex','--rules',','.join(rules),'--quiet','--no-progress']
     if terms: base+=['--redact-file',str(extra)]
@@ -351,8 +403,8 @@ def process_archive(args, progress, src, out, policy, prefix=''):
     progress.update(prefix+'Counting files in archive (metadata pass)', True)
     with tarfile.open(src, 'r|*') as scan:
         for index, member in enumerate(scan, 1):
-            if index > args.max_members: raise ValueError('Archive member limit exceeded')
-            if not safe_path(member.name): raise ValueError('Unsafe input path')
+            if index > args.max_members: raise SafeError('Archive member limit exceeded')
+            if not safe_path(member.name): raise SafeError('Unsafe input path')
             if not member.isdir(): total += 1
             if member.isfile() and not excluded(member.name) and allowed_file(member.name, extensions): candidates += 1
             if index % 100 == 0:
@@ -368,31 +420,32 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 f'OK {stats["included"]:,} Timeout {stats["excluded_timeout"]:,} Skip {skipped-stats["excluded_timeout"]:,} | {activity}')
     with tempfile.TemporaryDirectory(prefix='.diag-',dir=out.parent) as td:
         tmp=Path(td); archive=tmp/'result.tar.gz'; raw=tmp/'input'; clean=tmp/'output'; rep=tmp/'report.json'
-        def sanitize(data, aggregate=False):
-            nonlocal calls, mapping_reports, mapping_missing
-            calls += 1
-            kind = 'Sanitizing file content' if aggregate else 'Sanitizing archive path component'
-            progress.update(status(f'{kind} ({len(data):,} bytes; timeout {timeout_label})'))
+        def invoke(data, raw, clean, rep):
             raw.write_bytes(data)
             clean.unlink(missing_ok=True); rep.unlink(missing_ok=True)
-            r=subprocess.run(base+[str(raw),'-o',str(clean),'--report',str(rep),'--report-format','json'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=timeout)
+            r=subprocess.run(base+[str(raw),'-o',str(clean),'--report',str(rep),'--report-format','json'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE if getattr(args,'debug_log',None) else subprocess.DEVNULL,timeout=timeout)
             if r.returncode or not clean.is_file() or not rep.is_file():
-                progress.emit(f'Sanitizer failed during {kind.lower()} (exit code {r.returncode})')
-                raise ValueError('SOC Prime processing failed; no archive released')
+                raise SafeError(f'SOC Prime processing failed (exit code {r.returncode}); no archive released') from (subprocess.CalledProcessError(r.returncode, 'logtotal-sanitize', stderr=r.stderr) if r.stderr else None)
             info=json.loads(rep.read_text()); result=clean.read_bytes()
-            if aggregate:
-                counts.update(info['counts'])
-                if getattr(args,'redaction_report',False):
-                    entries=info.get('replacements')
-                    if isinstance(entries,list):
-                        mapping_reports+=1
-                        for entry in entries:
-                            if isinstance(entry,dict) and all(isinstance(entry.get(k),str) for k in ('ruleId','original','replacement')) and isinstance(entry.get('count'),int) and entry['count']>0:
-                                replacement_counts[(entry['ruleId'],entry['original'],entry['replacement'])]+=entry['count']
-                            else: mapping_missing+=1
-                    else: mapping_missing+=1
             rep.unlink(); raw.unlink(); clean.unlink()
-            return result
+            return result, info
+        def sanitize(data):
+            return invoke(data,raw,clean,rep)[0]
+        def worker(data, original, newname, started):
+            with tempfile.TemporaryDirectory(prefix='worker-',dir=tmp) as wd:
+                w=Path(wd); r=w/'input'; c=w/'output'; p=w/'report.json'
+                try:
+                    result, info=invoke(data,r,c,p)
+                except subprocess.TimeoutExpired:
+                    return None, None, [], round(time.monotonic()-started,3)
+                audit_rows=[]
+                if auditing:
+                    for before, after in ((data,result),(original.encode(),newname.encode())):
+                        r.write_bytes(before); c.write_bytes(after)
+                        proc=subprocess.run(policy['audit_command']+[str(r),str(c)],capture_output=True,check=True,timeout=args.timeout or 1800)
+                        audit_rows.extend(json.loads(proc.stdout))
+                        r.unlink(); c.unlink()
+                return result, info, audit_rows, round(time.monotonic()-started,3)
         path_cache=policy['path_cache']
         def path_name(name):
             parts=[]
@@ -401,15 +454,55 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 if part not in path_cache: path_cache[part]=sanitize(part.encode()).decode().rstrip('\r\n')
                 s=path_cache[part]
                 s=re.sub(r'<([A-Z]+):([0-9a-fA-F]+)>',r'\1-\2',s)
-                if not safe_path(s) or '/' in s or not s or s in ('.','..') or ':' in s or '<' in s or '>' in s: raise ValueError('Unsafe sanitized path')
+                if not safe_path(s) or '/' in s or not s or s in ('.','..') or ':' in s or '<' in s or '>' in s: raise SafeError('Unsafe sanitized path')
                 parts.append(s)
             return '/'.join(parts)
-        with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest:
+        workers=getattr(args,'workers',1)
+        pending=collections.deque()
+        def record_timeout(m, stage, elapsed):
+            nonlocal completed_candidates
+            stats['excluded_timeout']+=1; completed_candidates+=1
+            timeouts.append({'original_path':m.name,'size_bytes':m.size,'stage':stage,'timeout_seconds':args.timeout,'file_elapsed_seconds':elapsed,'status':'excluded_timeout'})
+            temp_report=tmp/'timeouts.json'
+            temp_report.write_text(json.dumps({'internal_only':True,'files':timeouts},indent=2))
+            if len(timeouts)==1:
+                os.link(temp_report,private_report); temp_report.unlink()
+            else: os.replace(temp_report,private_report)
+            progress.update(status('File timed out; omitted'),True)
+        def consume(dest):
+            nonlocal completed_candidates, mapping_reports, mapping_missing
+            m,newname,future,elapsed=pending.popleft()
+            if future is None:
+                record_timeout(m,'archive_path',elapsed); return
+            result,info,audit_rows,elapsed=future.result()
+            if result is None:
+                record_timeout(m,'file_content',elapsed); return
+            if newname in names: raise SafeError('Sanitized archive path collision')
+            counts.update(info['counts'])
+            if getattr(args,'redaction_report',False):
+                entries=info.get('replacements')
+                if isinstance(entries,list):
+                    mapping_reports+=1
+                    for e in entries:
+                        if isinstance(e,dict) and all(isinstance(e.get(k),str) for k in ('ruleId','original','replacement')) and isinstance(e.get('count'),int) and e['count']>0:
+                            replacement_counts[(e['ruleId'],e['original'],e['replacement'])]+=e['count']
+                        else: mapping_missing+=1
+                else: mapping_missing+=1
+            for row in audit_rows:
+                key=(row['rule'],row['original']); audit_totals[key][0]+=row['before']; audit_totals[key][1]+=row['after']
+                if row['after']: residuals.append({**row,'original_path':m.name})
+            names.add(newname)
+            entry=tarfile.TarInfo(newname); entry.size=len(result); entry.mode=0o600; entry.mtime=m.mtime
+            dest.addfile(entry,io.BytesIO(result)); stats['included']+=1; completed_candidates+=1
+            processed_files.append({'path':newname,'input_size_bytes':m.size,'output_size_bytes':len(result),'elapsed_seconds':elapsed,'status':'completed'})
+            progress.update(status(f'File completed | In flight: {len(pending)}'))
+            if not progress.tty and (stats['included']==1 or stats['included']%25==0): progress.emit(status('Progress'))
+        with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest, ThreadPoolExecutor(max_workers=workers) as pool:
             for m in inp:
                 stats['seen']+=1
                 progress.update(status('Reading archive'))
-                if stats['seen']>args.max_members: raise ValueError('Archive member limit exceeded')
-                if not safe_path(m.name): raise ValueError('Unsafe input path')
+                if stats['seen']>args.max_members: raise SafeError('Archive member limit exceeded')
+                if not safe_path(m.name): raise SafeError('Unsafe input path')
                 if m.isdir(): continue
                 if not m.isfile(): stats['excluded_nonregular']+=1; progress.update(status('Skipping excluded entry')); continue
                 if excluded(m.name): stats['excluded_policy']+=1; progress.update(status('Skipping excluded entry')); continue
@@ -420,65 +513,24 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 except UnicodeDecodeError: stats['excluded_binary_or_encoding']+=1; completed_candidates+=1; progress.update(status('Skipping excluded entry')); continue
                 if any(ord(c)<32 and c not in '\t\n\r\f' for c in text): stats['excluded_binary_or_encoding']+=1; completed_candidates+=1; progress.update(status('Skipping excluded entry')); continue
                 stats['input_bytes']+=len(data)
-                if stats['input_bytes']>args.max_total_mib*1024**2: raise ValueError('Archive text size limit exceeded')
-                stage = 'archive_path'
-                started = time.monotonic()
+                if stats['input_bytes']>args.max_total_mib*1024**2: raise SafeError('Archive text size limit exceeded')
+                started=time.monotonic()
                 try:
                     newname=path_name(m.name)
-                    if newname in names: raise ValueError('Sanitized archive path collision')
-                    stage = 'file_content'
-                    result=sanitize(data,True)
                 except subprocess.TimeoutExpired:
-                    # subprocess.run kills and waits for the child before raising.
-                    # Discard every partial output, never copy the original member.
-                    for temporary in (raw, clean, rep):
-                        temporary.unlink(missing_ok=True)
-                    stats['excluded_timeout'] += 1
-                    completed_candidates += 1
-                    timeouts.append({'original_path': m.name, 'size_bytes': m.size,
-                                     'stage': stage, 'timeout_seconds': args.timeout,
-                                     'file_elapsed_seconds': round(time.monotonic()-started, 2),
-                                     'status': 'excluded_timeout'})
-                    # Persist immediately, even if a later non-timeout error aborts.
-                    # This report is INTERNAL ONLY and contains sensitive original paths.
-                    temp_report = tmp/'timeouts.json'
-                    temp_report.write_text(json.dumps({'internal_only': True, 'files': timeouts}, indent=2))
-                    if len(timeouts) == 1:
-                        os.link(temp_report, private_report)
-                        temp_report.unlink()
-                    else:
-                        os.replace(temp_report, private_report)
-                    progress.update(status('File timed out; omitted'), True)
-                    continue
-                if auditing:
-                    # Audit only successfully processed members, including the final archive path.
-                    progress.update(status('Auditing sanitized output'))
-                    audit_rows=[]
-                    for before, after in ((data,result),(m.name.encode(),newname.encode())):
-                        raw.write_bytes(before); clean.write_bytes(after)
-                        r=subprocess.run(policy['audit_command']+[str(raw),str(clean)],capture_output=True,check=True,timeout=args.timeout or 1800)
-                        audit_rows.extend(json.loads(r.stdout))
-                        raw.unlink(); clean.unlink()
-                    for row in audit_rows:
-                        key=(row['rule'],row['original'])
-                        audit_totals[key][0]+=row['before']; audit_totals[key][1]+=row['after']
-                        if row['after']: residuals.append({**row,'original_path':m.name})
-                names.add(newname)
-                entry=tarfile.TarInfo(newname); entry.size=len(result); entry.mode=0o600; entry.mtime=m.mtime
-                progress.update(status('Writing sanitized file'))
-                dest.addfile(entry,io.BytesIO(result)); stats['included']+=1; completed_candidates+=1
-                processed_files.append({'path': newname, 'input_size_bytes': m.size,
-                                        'output_size_bytes': len(result),
-                                        'elapsed_seconds': round(time.monotonic()-started, 3),
-                                        'status': 'completed'})
-                progress.update(status('File completed'))
-                if not progress.tty and (stats['included'] == 1 or stats['included'] % 25 == 0):
-                    progress.emit(status('Progress'))
+                    for temporary in (raw,clean,rep): temporary.unlink(missing_ok=True)
+                    pending.append((m,None,None,round(time.monotonic()-started,3)))
+                else:
+                    pending.append((m,newname,pool.submit(worker,data,m.name,newname,started),None))
+                if len(pending)>=workers:
+                    progress.update(status(f'Waiting for file | In flight: {len(pending)}'))
+                    consume(dest)
+            while pending: consume(dest)
         progress.update(status('Archive processing complete; publishing aggregate report'), True)
-        if stats['included'] + sum(v for k,v in stats.items() if k.startswith('excluded_')) != total: raise ValueError('Archive changed between passes')
-        if completed_candidates != candidates: raise ValueError('Candidate count changed between passes')
+        if stats['included'] + sum(v for k,v in stats.items() if k.startswith('excluded_')) != total: raise SafeError('Archive changed between passes')
+        if completed_candidates != candidates: raise SafeError('Candidate count changed between passes')
         stats['target_files']=candidates
-        summary={'status': 'completed_with_timeouts' if timeouts else 'completed', 'files':dict(stats),'processed_files':processed_files,'matches_by_rule':dict(counts),'review_required':True,**policy['metadata']}
+        summary={'status': 'completed_with_timeouts' if timeouts else 'completed', 'files':dict(stats),'processed_files':processed_files,'workers':workers,'matches_by_rule':dict(counts),'review_required':True,**policy['metadata']}
         if auditing:
             summary['verification']='residuals_found' if residuals else 'no_known_residuals'
             summary['residual_match_count']=sum(r['after'] for r in residuals)
@@ -488,13 +540,13 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 private_json(Path(str(out)+'.verification.private.json'),{'residuals':residuals,'scope':'included content and final archive paths; known literals and custom rules only'})
             if residuals and getattr(args,'fail_on_residual',False):
                 # No support-safe report or archive is published on verification failure.
-                raise ValueError('Verification found residuals')
+                raise SafeError('Verification found residuals')
         if timeouts:
             summary['internal_timeout_report'] = private_report.name
         if not stats['included']:
             summary['status'] = 'failed_no_files_included'
             with report.open('x') as f: json.dump(summary,f,indent=2)
-            raise ValueError('No files included')
+            raise SafeError('No files included')
         # Do not overwrite existing destinations; remove report if archive publication fails.
         with report.open('x') as f: json.dump(summary,f,indent=2)
         try: os.link(archive,out)
@@ -517,7 +569,10 @@ def main():
     p.add_argument('--redaction-report',action='store_true',help='Write private before/after counts per known value')
     p.add_argument('--verify',action='store_true',help='Write private residual match report')
     p.add_argument('--fail-on-residual',action='store_true',help='Require verification and block archive publication on known residuals')
+    p.add_argument('--workers',type=int,default=1,help='Concurrent file workers (1-32; default: 1)')
+    p.add_argument('--debug-log',metavar='PATH',help='Write private exception details to a new mode-0600 file; may contain sensitive data')
     a=p.parse_args()
+    if not 1 <= a.workers <= 32: p.error('--workers must be between 1 and 32')
     if a.fail_on_residual: a.verify=True
     if a.dry_run and any((a.input,a.output,a.batch_inputs,a.input_dir,a.output_dir,a.verify,a.redaction_report)): p.error('Dry run accepts policy arguments only')
     if a.batch_inputs or a.input_dir:
@@ -526,7 +581,31 @@ def main():
     if not 0 < a.progress_interval < float('inf'): p.error('--progress-interval must be positive and finite')
     if a.timeout < 0: p.error('--timeout must be nonnegative')
     if a.inventory and a.inventory_json: p.error('Use inventory or inventory JSON, not both')
-    try: run(a)
-    except subprocess.TimeoutExpired: p.exit(1,'A subprocess exceeded its timeout; current archive not published; earlier completed batch outputs may remain.\n')
-    except Exception: p.exit(1,'Sanitization failed; verify configuration, local CLI and archive. Earlier completed batch outputs may remain. No raw diagnostics printed.\n')
+    debug=None
+    if a.debug_log:
+        try: debug=os.fdopen(os.open(a.debug_log,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf-8')
+        except OSError as e: p.exit(1,f'Cannot create new private debug log (errno {e.errno}).\n')
+    try:
+        run(a)
+    except Exception as e:
+        if debug:
+            try:
+                traceback.print_exc(file=debug)
+                cause=e
+                while cause is not None:
+                    if isinstance(cause,(subprocess.CalledProcessError,subprocess.TimeoutExpired)):
+                        err=getattr(cause,'stderr',None)
+                        if err: print('Subprocess stderr:', err.decode(errors='replace') if isinstance(err,bytes) else err,file=debug)
+                    cause=cause.__cause__ or (None if cause.__suppress_context__ else cause.__context__)
+                debug.flush()
+            except OSError:
+                print('Warning: could not write private debug log.',file=sys.stderr)
+        if isinstance(e,SafeError): message=str(e)
+        elif isinstance(e,subprocess.TimeoutExpired): message='A subprocess exceeded its timeout'
+        elif isinstance(e,subprocess.CalledProcessError): message=f'Subprocess failed (exit code {e.returncode})'
+        elif isinstance(e,OSError): message=f'File or process operation failed (errno {e.errno})'
+        else: message=f'Unexpected {type(e).__name__}'
+        p.exit(1,f'Error [{getattr(a,"last_stage","initialization")}]: {message}. Earlier completed batch outputs may remain. '+('See private debug log.\n' if debug else 'Use --debug-log PATH for private details.\n'))
+    finally:
+        if debug: debug.close()
 if __name__=='__main__': main()

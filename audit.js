@@ -5,9 +5,12 @@ const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const rules = [];
 // Scan each literal independently so nested/overlapping terms are not hidden.
 for (const term of policy.terms) rules.push(['sensitive_terms', new RegExp(escape(term), 'g')]);
-for (const rule of policy.rules) for (const pattern of rule.patterns) {
-  const regex = new RegExp(pattern, 'g');
-  if (regex.test('')) throw new Error('Empty match not allowed');
+for (const [i, rule] of policy.rules.entries()) for (const [j, pattern] of rule.patterns.entries()) {
+  let regex;
+  try { regex = new RegExp(pattern, 'g'); } catch (_) {
+    console.error(`RULE_ERROR ${i} ${j} syntax`); process.exit(1);
+  }
+  if (regex.test('')) { console.error(`RULE_ERROR ${i} ${j} empty`); process.exit(1); }
   rules.push([rule.id, regex]);
 }
 function scan(text) {

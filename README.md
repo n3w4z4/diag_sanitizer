@@ -4,7 +4,7 @@ A lightweight Python wrapper around [SOC Prime's LogTotal Sanitizer](https://git
 
 The tool replaces sensitive infrastructure identifiers and credentials while retaining useful troubleshooting context. It supports individual diagnostics and batches from distributed Splunk environments, with optional Ansible inventory and index name discovery.
 
-> **Status:** Prototype (v0.11). Wrapper tests use a mock sanitizer; compatibility with the actual upstream CLI must be validated before production use. Review all sanitized data before external release.
+> **Status:** Prototype (v0.13). Wrapper tests use a mock sanitizer; compatibility with the actual upstream CLI must be validated before production use. Review all sanitized data before external release.
 
 ## Features
 
@@ -328,7 +328,7 @@ Run this task after collection with the linear strategy and no `serial`, or in a
 - Keep the key, original archives, inventory exports and index exports private. Never commit or distribute them. Reuse a key within a support case; rotate it between unrelated cases as appropriate.
 - Use a trusted encrypted workstation and private output directories. Temporary files may contain raw log data and upstream replacement reports; cleanup is not secure erasure.
 - Pseudonymization does not guarantee irreversible anonymization. Tokens may change with matching context, and replacements may alter IP, DNS or configuration syntax.
-- Default resource limits are 64 MiB per file, 4096 MiB of eligible text per archive, 50,000 archive members and 180 seconds per upstream invocation. See `--help` for overrides. A new upstream process is launched for each eligible file and uncached path component.
+- Default resource limits are 64 MiB per file, 4096 MiB of eligible text per archive, 50,000 archive members and 1800 seconds per upstream invocation. See `--help` for overrides. A new upstream process is launched for each eligible file and uncached path component.
 - No independent residual-data scanner is implemented. Detection rules and exclusions are not exhaustive. Review sanitized content, filenames and reports before sharing; zero reported matches does not establish safety.
 
 ## Testing
@@ -421,3 +421,36 @@ which can materially increase runtime for large inventories and files. Audit sub
 configured timeout (1800 seconds if sanitizer timeouts are disabled); audit failure aborts publication.
 The ordinary report and archive still require manual review, even when no known residuals are found.
 The upstream package is not bundled; integration against your exact installed release is required.
+
+## v0.12: parallel file processing
+
+Use `--workers 4` to run up to four file-content workers within each archive. The default is 1 (backwards-compatible); valid values are 1–32. Each worker uses a separate private temporary directory and the same immutable key and rules. Archive paths are sanitized on the coordinator, and TAR output and reports are aggregated in original member order. The number of queued files is bounded by the worker count. Archives are still processed sequentially. A path-sanitization invocation may overlap with file workers.
+
+```bash
+python3 sanitize_diag.py --input-dir diags --output-dir sanitized_diags \
+  --cli node_modules/.bin/logtotal-sanitize --config config.json \
+  --key-file anonymization.key --workers 4
+```
+
+Start with 2–4 workers and measure CPU, RAM and elapsed time. Each worker launches its own Node process; memory use increases with worker count and file sizes. An early slow file can delay the ordered writer and scheduling of later files. Speedup depends on the workload; no real-engine benchmark has been performed. Existing timeout exclusions, verification gates and private reports remain enabled as before. Per-file elapsed time includes path handling and content/audit processing, not time waiting for ordered writing.
+
+## v0.13: descriptive validation and private diagnostics
+
+Errors now include the processing stage, JSON line/column, configuration field or
+custom-rule/pattern index when known. Boolean settings must be JSON booleans,
+not quoted strings. Regex validation reports invalid JavaScript syntax or an
+empty-string match without printing the expression. Unknown top-level settings
+remain accepted for compatibility; unknown custom-rule attributes are rejected.
+
+```bash
+python3 sanitize_diag.py --dry-run --config config.json \
+  --key-file anonymization.key --cli ./node_modules/.bin/logtotal-sanitize \
+  --debug-log debug.private.log
+```
+
+`--debug-log PATH` creates a new mode-0600 file (never overwrites), recording
+tracebacks and captured stderr from failing subprocesses where available. It may
+contain sensitive paths, configuration details or diagnostic data; never share
+it externally. Successful runs may leave an empty log. This is failure logging,
+not a continuous execution trace; per-file timeout exclusions remain in reports.
+Use a fresh log filename on each run. Update both `sanitize_diag.py` and `audit.js`.
