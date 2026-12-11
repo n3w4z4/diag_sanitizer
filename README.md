@@ -1,4 +1,4 @@
-# diag_sanitizer v0.14 — standalone prototype
+# diag_sanitizer v0.15 — standalone prototype
 
 Offline Splunk diagnostic sanitizer using only the Python standard library. The SOC Prime LogTotal engine, Node.js, npm and JavaScript audit helper are no longer required. This is a new engine, not a feature-equivalent replacement for SOC Prime. Review every archive before external release.
 
@@ -26,7 +26,7 @@ python3 sanitize_diag.py --input-dir diags --output-dir sanitized_diags \
   --fail-on-residual --workers 4
 ```
 
-Single archive: replace the input/output directory options with `original.tar.gz sanitized.tar.gz`. The `--cli` option has been removed. `--timeout` accepts only zero: a hard per-file regex timeout has not been implemented. Use trusted, bounded custom expressions; pathological regexes can hang a worker or path sanitization. Output destinations must be new and distinct, including private reports. Use unique filenames per execution. `--debug-log debug.private.log` captures private exceptions. `--verify` writes residual reports; `--fail-on-residual` implies verification and blocks publication if a known residual is detected. Batch archives remain sequential, and bounded file processing uses persistent worker processes within each archive. Default is one worker; maximum 32. `--max-mib`, `--max-total-mib`, `--max-members`, `--progress-interval` and `--quiet` remain available. Default eligible extensions are `.log` and `.conf`; binary/unsupported/oversized files and selected sensitive paths are excluded, not copied. Use `--help` for details.
+Single archive: replace the input/output directory options with `original.tar.gz sanitized.tar.gz`. The `--cli` option has been removed. `--timeout SECONDS` enables a per-file deadline (default 0, disabled). The parent polls worker deadlines while collecting results; an overdue worker is terminated and replaced. A late result is discarded, and timed-out files are omitted, never copied raw. The deadline covers worker startup/dispatch, path and content sanitization, verification and serialization; parent archive I/O is outside the deadline and can delay enforcement. Unexpected worker failures abort the archive rather than publish incomplete results. Use trusted, bounded custom expressions. Output destinations must be new and distinct, including private reports. Use unique filenames per execution. `--debug-log debug.private.log` captures private exceptions. `--verify` writes residual reports; `--fail-on-residual` implies verification and blocks publication if a known residual is detected. Batch archives remain sequential, and bounded file processing uses persistent worker processes within each archive. Default is one worker; maximum 32. `--max-mib`, `--max-total-mib`, `--max-members`, `--progress-interval` and `--quiet` remain available. Default eligible extensions are `.log` and `.conf`; binary/unsupported/oversized files and selected sensitive paths are excluded, not copied. Use `--help` for details.
 
 ## Configuration
 
@@ -54,4 +54,15 @@ HMAC-SHA256 with a 96-bit displayed digest provides deterministic pseudonyms wit
 python3 -m unittest discover -s tests -v
 ```
 
-Six standalone tests exercise deterministic pseudonyms, domain/host overlap, credential examples, domain-only inventory, two-worker archive processing with reports, and offline installer/key preservation. Legacy mock SOC Prime tests are retained in `legacy_tests/` as historical references and are not compatible with this engine. Python 3.7 grammar checked; runtime tests performed on 3.13 only.
+Eight standalone tests exercise deterministic pseudonyms, domain/host overlap, credential examples, domain-only inventory, two-worker archive processing with reports, offline installer/key preservation, completion-order collection, deadline omissions, replacement worker recovery and report accounting. Legacy mock SOC Prime tests are retained in `legacy_tests/` as historical references and are not compatible with this engine. Python 3.7 grammar checked; runtime tests performed on 3.13 only.
+
+## v0.15 progress and performance
+
+```bash
+python3 sanitize_diag.py --input-dir diags --output-dir sanitized_diags_v15 \
+  --config config.json --key-file anonymization.key --workers 4 \
+  --timeout 180 --progress-interval 1 --show-active-paths \
+  --redaction-report --verify
+```
+
+Worker lines show original uncompressed member size and wall time since dispatch. By default file IDs replace original paths; `--show-active-paths` deliberately exposes sensitive paths in local terminal output. Never share that terminal log. `--quiet` suppresses progress. The metadata pass counts candidate files and their uncompressed bytes, including candidates later skipped for size or encoding. Byte progress represents resolved candidates (including timed-out/skipped files), not bytes sanitized successfully. Aggregate throughput counts only successfully sanitized input bytes divided by elapsed archive time. Worker elapsed time includes path sanitization and enabled audits; per-file throughput is based on that rounded duration (minimum denominator 1 ms). Replacement counts cover content, not path replacements. Files may be written in completion order; reports are sorted by original member ID. Persistent worker slots use private temporary input/result files rather than large IPC payloads; disk usage and I/O can increase. Temporary deletion is not secure erasure. No raw timed-out file is published. Timeout reports contain original paths and must remain private. Unexpected errors abort the current archive, with exception details available through `--debug-log`; no completed per-file report is guaranteed on fatal failure. No real-world speedup has yet been measured.

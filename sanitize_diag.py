@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Standalone offline Splunk diagnostic sanitizer."""
-import multiprocessing
 import argparse, collections, gzip, io, ipaddress, json, os, re, shutil, subprocess, tarfile, tempfile, time, sys, threading, traceback
 from pathlib import Path, PurePosixPath
-from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeout
-from engine import Engine, init_worker, work
+from scheduler import Slots
+from engine import Engine
 
 def unlink_if_exists(path):
     try: path.unlink()
@@ -29,6 +28,7 @@ class Progress:
         self.worker = None
         self.tty = sys.stderr.isatty()
         self.drawn = False
+        self.lines_drawn = 0
         self.last_draw = 0.0
 
     def emit(self, message):
@@ -37,7 +37,14 @@ class Progress:
                 line = f'[{time.monotonic()-self.start:7.1f}s] {message}'
                 if self.tty:
                     width = shutil.get_terminal_size((100, 24)).columns
-                    sys.stderr.write('\r\x1b[2K' + line[:max(1, width-1)])
+                    lines = line.splitlines()
+                    if self.lines_drawn: sys.stderr.write('\r' + ('\x1b[%dA' % (self.lines_drawn-1) if self.lines_drawn>1 else ''))
+                    for i in range(max(self.lines_drawn,len(lines))):
+                        if i: sys.stderr.write('\n')
+                        sys.stderr.write('\r\x1b[2K'+(lines[i][:max(1,width-1)] if i<len(lines) else ''))
+                    extra=max(0,self.lines_drawn-len(lines))
+                    if extra: sys.stderr.write('\r\x1b[%dA' % extra)
+                    self.lines_drawn=len(lines)
                     sys.stderr.flush()
                     self.drawn = True
                     self.last_draw = time.monotonic()
@@ -177,7 +184,7 @@ def allowed_file(name, extensions):
 def run(args):
     with Progress(getattr(args, 'progress_interval', 10), getattr(args, 'quiet', False)) as progress:
         try: return process(args, progress)
-        finally: args.last_stage=progress.stage
+        finally: args.last_stage=progress.stage.split("\n",1)[0]
 
 def process(args, progress):
     progress.update('Validating input, key and configuration', True)
@@ -367,7 +374,7 @@ def prepare(args, progress, tmp, key_bytes):
             if compiled.search(''): raise SafeError(f'custom_rules[{i}].patterns[{j}]: regex matches empty string')
     spec={'key':key_bytes.strip().decode('ascii'),'terms':sorted(terms),'domains':effective,'rules':rules,'custom':custom_rules}
     discovery={**details,'discovered_domains':sorted(discovered),'configured_domains':configured,'effective_domains':effective,'excluded_domains':cfg.get('inventory_domain_exclusions',[]),'sensitive_terms':sorted(terms),'index_terms':sorted(indexes),'custom_rules':custom_rules}
-    metadata={'inventory_terms':inventory_count,'index_terms':len(indexes),'sensitive_terms_total':len(terms),'domain_rules':len(effective),'custom_rules_count':len(custom_rules),'rules':rules,'include_extensions':sorted(extensions),'engine':'standalone-v0.14'}
+    metadata={'inventory_terms':inventory_count,'index_terms':len(indexes),'sensitive_terms_total':len(terms),'domain_rules':len(effective),'custom_rules_count':len(custom_rules),'rules':rules,'include_extensions':sorted(extensions),'engine':'standalone-v0.15'}
     return {'spec':spec,'engine':Engine(spec),'extensions':extensions,'metadata':metadata,'path_cache':{},'discovery':discovery,'custom_rules':custom_rules}
 
 
@@ -384,48 +391,56 @@ def process_archive(args, progress, src, out, policy, prefix=''):
     private_report = Path(str(out)+'.timeouts.private.json')
     timeout = args.timeout or None
     timeout_label = f'{timeout}s' if timeout else 'disabled'
-    calls = 0
     total = 0
     candidates = 0
     completed_candidates = 0
+    candidate_bytes = 0
+    resolved_bytes = 0
+    successful_bytes = 0
+    archive_start = time.monotonic()
+    pool = None
     progress.update(prefix+'Counting files in archive (metadata pass)', True)
     with tarfile.open(src, 'r|*') as scan:
         for index, member in enumerate(scan, 1):
             if index > args.max_members: raise SafeError('Archive member limit exceeded')
             if not safe_path(member.name): raise SafeError('Unsafe input path')
             if not member.isdir(): total += 1
-            if member.isfile() and not excluded(member.name) and allowed_file(member.name, extensions): candidates += 1
+            if member.isfile() and not excluded(member.name) and allowed_file(member.name, extensions):
+                candidates += 1; candidate_bytes += member.size
             if index % 100 == 0:
                 progress.update(prefix+f'Counting archive entries: {total:,} files found')
     progress.update(prefix+'Preparing archive', True)
     def status(activity):
         skipped = sum(v for k,v in stats.items() if k.startswith('excluded_'))
-        done = stats['included'] + skipped
         pct = 100 * completed_candidates / candidates if candidates else 0
-        filled = min(20, int(pct / 5))
-        bar = '#' * filled + '-' * (20 - filled)
-        return (prefix+f'[{bar}] {pct:5.1f}% {completed_candidates:,}/{candidates:,} target files | '
-                f'OK {stats["included"]:,} Timeout {stats["excluded_timeout"]:,} Skip {skipped-stats["excluded_timeout"]:,} | {activity}')
+        bpct = 100 * resolved_bytes / candidate_bytes if candidate_bytes else 0
+        speed = successful_bytes / 1048576 / max(time.monotonic()-archive_start,0.001)
+        active = pool.active() if pool is not None else []
+        line = (prefix+f'{pct:5.1f}% {completed_candidates:,}/{candidates:,} target files | '
+                f'Bytes {resolved_bytes/1048576:.2f}/{candidate_bytes/1048576:.2f} MiB ({bpct:.1f}%) | '
+                f'\n  OK {stats["included"]:,} Timeout {stats["excluded_timeout"]:,} Skip {skipped-stats["excluded_timeout"]:,} | '
+                f'{speed:.2f} MiB/s | Active {len(active)}/{workers} | {activity}')
+        for number, ident, member, started in active:
+            label = f'file #{ident}'
+            if getattr(args,'show_active_paths',False):
+                # Escape control characters, including terminal escape sequences.
+                label = ascii(member.name)
+            line += f'\n  Worker {number}: {label} | {member.size/1048576:.2f} MiB ({member.size:,} B) | {time.monotonic()-started:.1f}s'
+        return line
+    workers=getattr(args,'workers',1)
     with tempfile.TemporaryDirectory(prefix='.diag-',dir=out.parent) as td:
-        tmp=Path(td); archive=tmp/'result.tar.gz'; raw=tmp/'input'; clean=tmp/'output'; rep=tmp/'report.json'
-        def sanitize(data):
-            return policy['engine'].sanitize(data.decode('utf-8'))[0].encode('utf-8')
-        path_cache=policy['path_cache']
-        def path_name(name):
-            parts=[]
-            for part in PurePosixPath(name).parts:
-                # Tokens contain angle brackets and colons: normalize them only in archive names.
-                if part not in path_cache: path_cache[part]=sanitize(part.encode()).decode().rstrip('\r\n')
-                s=path_cache[part]
-                s=re.sub(r'<([A-Z]+):([0-9a-fA-F]+)>',r'\1-\2',s)
-                if not safe_path(s) or '/' in s or not s or s in ('.','..') or ':' in s or '<' in s or '>' in s: raise SafeError('Unsafe sanitized path')
-                parts.append(s)
-            return '/'.join(parts)
-        workers=getattr(args,'workers',1)
-        pending=collections.deque()
-        def record_timeout(m, stage, elapsed):
-            nonlocal completed_candidates
-            stats['excluded_timeout']+=1; completed_candidates+=1
+        tmp=Path(td); archive=tmp/'result.tar.gz'
+        names=set()
+        def skipped_file(m, ident, reason, candidate=False):
+            nonlocal completed_candidates, resolved_bytes
+            stats[reason]+=1
+            if candidate:
+                completed_candidates+=1; resolved_bytes+=m.size
+            processed_files.append({'file_id':ident,'input_size_bytes':m.size,'output_size_bytes':None,'elapsed_seconds':None,'throughput_mib_per_second':None,'replacements':None,'status':'skipped','reason':reason})
+        def record_timeout(m, ident, stage, elapsed):
+            nonlocal completed_candidates, resolved_bytes
+            stats['excluded_timeout']+=1; completed_candidates+=1; resolved_bytes+=m.size
+            processed_files.append({'file_id':ident,'input_size_bytes':m.size,'output_size_bytes':None,'elapsed_seconds':round(elapsed,3),'throughput_mib_per_second':None,'replacements':None,'status':'timed_out'})
             timeouts.append({'original_path':m.name,'size_bytes':m.size,'stage':stage,'timeout_seconds':args.timeout,'file_elapsed_seconds':elapsed,'status':'excluded_timeout'})
             temp_report=tmp/'timeouts.json'
             temp_report.write_text(json.dumps({'internal_only':True,'files':timeouts},indent=2))
@@ -434,13 +449,11 @@ def process_archive(args, progress, src, out, policy, prefix=''):
             else: os.replace(temp_report,private_report)
             progress.update(status('File timed out; omitted'),True)
         def consume(dest):
-            nonlocal completed_candidates, mapping_reports, mapping_missing
-            m,newname,future,elapsed=pending.popleft()
-            if future is None:
-                record_timeout(m,'archive_path',elapsed); return
-            result,info,audit_rows,elapsed=future.result()
-            if result is None:
-                record_timeout(m,'file_content',elapsed); return
+            nonlocal completed_candidates, mapping_reports, mapping_missing, resolved_bytes, successful_bytes
+            ident,m,payload,wall_elapsed=pool.collect(timeout,lambda: progress.update(status('Processing files')))
+            if payload is None:
+                record_timeout(m,ident,'path_content_or_verification',wall_elapsed); return
+            newname,result,info,audit_rows,elapsed=payload
             if newname in names: raise SafeError('Sanitized archive path collision')
             counts.update(info['counts'])
             if getattr(args,'redaction_report',False):
@@ -458,38 +471,42 @@ def process_archive(args, progress, src, out, policy, prefix=''):
             names.add(newname)
             entry=tarfile.TarInfo(newname); entry.size=len(result); entry.mode=0o600; entry.mtime=m.mtime
             dest.addfile(entry,io.BytesIO(result)); stats['included']+=1; completed_candidates+=1
-            processed_files.append({'path':newname,'input_size_bytes':m.size,'output_size_bytes':len(result),'elapsed_seconds':elapsed,'status':'completed'})
-            progress.update(status(f'File completed | In flight: {len(pending)}'))
+            resolved_bytes+=m.size; successful_bytes+=m.size
+            processed_files.append({'file_id':ident,'path':newname,'input_size_bytes':m.size,'output_size_bytes':len(result),'elapsed_seconds':elapsed,'wall_elapsed_seconds':round(wall_elapsed,3),'throughput_mib_per_second':round(m.size/1048576/max(elapsed,0.001),3),'replacements':sum(info['counts'].values()),'status':'completed'})
+            progress.update(status('File completed'))
             if not progress.tty and (stats['included']==1 or stats['included']%25==0): progress.emit(status('Progress'))
-        with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest, ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(policy['spec'],), mp_context=multiprocessing.get_context('spawn')) as pool:
+        with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest, Slots(workers,policy['spec'],tmp) as pool:
             for m in inp:
                 stats['seen']+=1
                 progress.update(status('Reading archive'))
                 if stats['seen']>args.max_members: raise SafeError('Archive member limit exceeded')
                 if not safe_path(m.name): raise SafeError('Unsafe input path')
                 if m.isdir(): continue
-                if not m.isfile(): stats['excluded_nonregular']+=1; progress.update(status('Skipping excluded entry')); continue
-                if excluded(m.name): stats['excluded_policy']+=1; progress.update(status('Skipping excluded entry')); continue
-                if not allowed_file(m.name, extensions): stats['excluded_extension']+=1; progress.update(status('Skipping out-of-scope file')); continue
-                if m.size>args.max_mib*1024**2: stats['excluded_size']+=1; completed_candidates+=1; progress.update(status('Skipping excluded entry')); continue
+                if not m.isfile(): skipped_file(m,stats['seen'],'excluded_nonregular',False); progress.update(status('Skipping excluded entry')); continue
+                if excluded(m.name): skipped_file(m,stats['seen'],'excluded_policy',False); progress.update(status('Skipping excluded entry')); continue
+                if not allowed_file(m.name, extensions): skipped_file(m,stats['seen'],'excluded_extension',False); progress.update(status('Skipping out-of-scope file')); continue
+                if m.size>args.max_mib*1024**2: skipped_file(m,stats['seen'],'excluded_size',True); progress.update(status('Skipping excluded entry')); continue
                 data=inp.extractfile(m).read()
                 try: text=data.decode('utf-8')
-                except UnicodeDecodeError: stats['excluded_binary_or_encoding']+=1; completed_candidates+=1; progress.update(status('Skipping excluded entry')); continue
-                if any(ord(c)<32 and c not in '\t\n\r\f' for c in text): stats['excluded_binary_or_encoding']+=1; completed_candidates+=1; progress.update(status('Skipping excluded entry')); continue
+                except UnicodeDecodeError: skipped_file(m,stats['seen'],'excluded_binary_or_encoding',True); progress.update(status('Skipping excluded entry')); continue
+                if any(ord(c)<32 and c not in '\t\n\r\f' for c in text): skipped_file(m,stats['seen'],'excluded_binary_or_encoding',True); progress.update(status('Skipping excluded entry')); continue
                 stats['input_bytes']+=len(data)
                 if stats['input_bytes']>args.max_total_mib*1024**2: raise SafeError('Archive text size limit exceeded')
-                started=time.monotonic()
-                newname=path_name(m.name)
-                pending.append((m,newname,pool.submit(work,data,m.name,newname,started,auditing,getattr(args,'redaction_report',False)),None))
-                if len(pending)>=workers:
-                    progress.update(status(f'Waiting for file | In flight: {len(pending)}'))
+                pool.submit(stats['seen'],m,data,auditing,getattr(args,'redaction_report',False))
+                if len(pool.active())>=workers:
+                    progress.update(status('Processing files'))
                     consume(dest)
-            while pending: consume(dest)
+            while pool.active(): consume(dest)
+        pool = None
         progress.update(status('Archive processing complete; publishing aggregate report'), True)
         if stats['included'] + sum(v for k,v in stats.items() if k.startswith('excluded_')) != total: raise SafeError('Archive changed between passes')
-        if completed_candidates != candidates: raise SafeError('Candidate count changed between passes')
+        if completed_candidates != candidates or resolved_bytes != candidate_bytes: raise SafeError('Candidate count or size changed between passes')
         stats['target_files']=candidates
-        summary={'status': 'completed_with_timeouts' if timeouts else 'completed', 'files':dict(stats),'processed_files':processed_files,'workers':workers,'matches_by_rule':dict(counts),'review_required':True,**policy['metadata']}
+        stats['target_bytes']=candidate_bytes
+        stats['resolved_bytes']=resolved_bytes
+        stats['sanitized_input_bytes']=successful_bytes
+        processed_files.sort(key=lambda row:row['file_id'])
+        summary={'status': 'completed_with_timeouts' if timeouts else 'completed', 'files':dict(stats),'processed_files':processed_files,'workers':workers,'elapsed_seconds':round(time.monotonic()-archive_start,3),'throughput_mib_per_second':round(successful_bytes/1048576/max(time.monotonic()-archive_start,0.001),3),'matches_by_rule':dict(counts),'review_required':True,**policy['metadata']}
         if auditing:
             summary['verification']='residuals_found' if residuals else 'no_known_residuals'
             summary['residual_match_count']=sum(r['after'] for r in residuals)
@@ -514,7 +531,7 @@ def process_archive(args, progress, src, out, policy, prefix=''):
     return summary
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('input',nargs='?'); p.add_argument('output',nargs='?'); p.add_argument('--key-file',required=True); p.add_argument('--config'); p.add_argument('-i','--inventory',action='append',default=[]); p.add_argument('--inventory-json'); p.add_argument('--vault-id',action='append',default=[]); p.add_argument('--max-mib',type=int,default=64); p.add_argument('--max-total-mib',type=int,default=4096); p.add_argument('--max-members',type=int,default=50000); p.add_argument('--timeout',type=int,default=0,help='Legacy option; only 0 supported by standalone engine')
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('input',nargs='?'); p.add_argument('output',nargs='?'); p.add_argument('--key-file',required=True); p.add_argument('--config'); p.add_argument('-i','--inventory',action='append',default=[]); p.add_argument('--inventory-json'); p.add_argument('--vault-id',action='append',default=[]); p.add_argument('--max-mib',type=int,default=64); p.add_argument('--max-total-mib',type=int,default=4096); p.add_argument('--max-members',type=int,default=50000); p.add_argument('--timeout',type=int,default=0,help='Per-file wall-clock deadline in seconds, including path and verification (0 disables)')
     p.add_argument('--indexes-conf', action='append', default=[], metavar='PATH', help='Import index names from indexes.conf or plain btool indexes list output; repeatable')
     p.add_argument('--progress-interval', type=float, default=1, help='Seconds between heartbeat updates (default: 1)'); p.add_argument('--quiet', action='store_true', help='Suppress progress messages on stderr')
     batch=p.add_mutually_exclusive_group()
@@ -529,6 +546,7 @@ def main():
     p.add_argument('--verify',action='store_true',help='Write private residual match report')
     p.add_argument('--fail-on-residual',action='store_true',help='Require verification and block archive publication on known residuals')
     p.add_argument('--workers',type=int,default=1,help='Concurrent file workers (1-32; default: 1)')
+    p.add_argument('--show-active-paths',action='store_true',help='Show sensitive original paths locally in progress output; never share terminal logs')
     p.add_argument('--debug-log',metavar='PATH',help='Write private exception details to a new mode-0600 file; may contain sensitive data')
     a=p.parse_args()
     if not 1 <= a.workers <= 32: p.error('--workers must be between 1 and 32')
@@ -538,7 +556,7 @@ def main():
         if a.input or a.output or not a.output_dir: p.error('Batch mode requires --output-dir and no positional arguments')
     elif not a.dry_run and (not a.input or not a.output or a.output_dir): p.error('Provide INPUT OUTPUT or use batch mode')
     if not 0 < a.progress_interval < float('inf'): p.error('--progress-interval must be positive and finite')
-    if a.timeout != 0: p.error('Standalone engine does not support per-file timeouts; omit --timeout or use 0')
+    if a.timeout < 0: p.error('--timeout must be nonnegative')
     if a.inventory and a.inventory_json: p.error('Use inventory or inventory JSON, not both')
     debug=None
     if a.debug_log:

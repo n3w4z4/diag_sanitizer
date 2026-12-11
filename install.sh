@@ -39,6 +39,6 @@ else:
         try: os.unlink(name)
         except FileNotFoundError: pass
 PY
-printf 'Installation complete. No npm, pip or Node.js required.\nPython: '
+printf 'diag_sanitizer v0.15 installation complete. No npm, pip or Node.js required.\nPython: '
 "$python_bin" --version
 command -v ansible-inventory >/dev/null || echo 'Optional: use --inventory-json or install Ansible for native inventory resolution.'

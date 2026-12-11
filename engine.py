@@ -87,3 +87,20 @@ def work(data, original, newname, started, auditing, mappings):
     if auditing:
         rows=_ENGINE.audit(data.decode('utf-8'),result)+_ENGINE.audit(original,newname)
     return result.encode('utf-8'),info,rows,round(time.monotonic()-started,3)
+
+
+@functools.lru_cache(maxsize=16384)
+def _sanitized_component(part):
+    return _ENGINE.sanitize(part)[0].rstrip("\r\n")
+
+def sanitized_path(name):
+    """Sanitize path inside the worker, covered by the same deadline as content."""
+    from pathlib import PurePosixPath
+    parts = []
+    for part in PurePosixPath(name).parts:
+        value = _sanitized_component(part)
+        value = re.sub(r'<([A-Z]+):([0-9a-fA-F]+)>',r'\1-\2',value)
+        if not value or value in ('.','..') or any(c in value for c in '/\\:<>') or any(ord(c)<32 for c in value):
+            raise ValueError('Unsafe sanitized path')
+        parts.append(value)
+    return '/'.join(parts)
