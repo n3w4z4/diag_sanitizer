@@ -287,14 +287,16 @@ class SafeError(ValueError):
 
 def validate_custom_rules(rules):
     if not isinstance(rules, list): raise SafeError('custom_rules: expected a list')
-    seen=set(RULES)|{'internalDomains','sensitive_terms'}
+    seen=set(RULES)|{'internalDomains','sensitive_terms','private_keys'}
     for i, rule in enumerate(rules):
         path=f'custom_rules[{i}]'
         if not isinstance(rule,dict): raise SafeError(f'{path}: expected an object')
-        if set(rule)-{'id','label','description','mode','token','patterns'}: raise SafeError(f'{path}: unknown attribute')
+        if set(rule)-{'id','label','description','mode','token','patterns','scope','prefilter'}: raise SafeError(f'{path}: unknown attribute')
         if not isinstance(rule.get('id'),str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*',rule['id']): raise SafeError(f'{path}.id: expected a letter followed by letters, digits or underscores')
         if rule['id'] in seen: raise SafeError(f'{path}.id: duplicate or reserved ID')
         seen.add(rule['id'])
+        if rule.get('scope','line') not in ('line','file'): raise SafeError(f'{path}.scope: expected line or file')
+        if 'prefilter' in rule and (not isinstance(rule['prefilter'],str) or not rule['prefilter']): raise SafeError(f'{path}.prefilter: expected a nonempty string')
         if rule.get('mode')!='pseudo': raise SafeError(f'{path}.mode: expected pseudo')
         if not isinstance(rule.get('token'),str) or not re.fullmatch(r'[A-Z]+',rule['token']): raise SafeError(f'{path}.token: expected uppercase ASCII letters only')
         for k in ('label','description'):
@@ -372,9 +374,9 @@ def prepare(args, progress, tmp, key_bytes):
             try: compiled=re.compile(pattern)
             except re.error as e: raise SafeError(f'custom_rules[{i}].patterns[{j}]: invalid Python regex') from e
             if compiled.search(''): raise SafeError(f'custom_rules[{i}].patterns[{j}]: regex matches empty string')
-    spec={'key':key_bytes.strip().decode('ascii'),'terms':sorted(terms),'domains':effective,'rules':rules,'custom':custom_rules}
+    spec={'key':key_bytes.strip().decode('ascii'),'terms':sorted(terms),'domains':effective,'rules':rules,'custom':custom_rules,'profile':getattr(args,'profile',False)}
     discovery={**details,'discovered_domains':sorted(discovered),'configured_domains':configured,'effective_domains':effective,'excluded_domains':cfg.get('inventory_domain_exclusions',[]),'sensitive_terms':sorted(terms),'index_terms':sorted(indexes),'custom_rules':custom_rules}
-    metadata={'inventory_terms':inventory_count,'index_terms':len(indexes),'sensitive_terms_total':len(terms),'domain_rules':len(effective),'custom_rules_count':len(custom_rules),'rules':rules,'include_extensions':sorted(extensions),'engine':'standalone-v0.15'}
+    metadata={'inventory_terms':inventory_count,'index_terms':len(indexes),'sensitive_terms_total':len(terms),'domain_rules':len(effective),'custom_rules_count':len(custom_rules),'rules':rules,'include_extensions':sorted(extensions),'engine':'standalone-v0.16'}
     return {'spec':spec,'engine':Engine(spec),'extensions':extensions,'metadata':metadata,'path_cache':{},'discovery':discovery,'custom_rules':custom_rules}
 
 
@@ -469,10 +471,11 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 key=(row['rule'],row['original']); audit_totals[key][0]+=row['before']; audit_totals[key][1]+=row['after']
                 if row['after']: residuals.append({**row,'original_path':m.name})
             names.add(newname)
-            entry=tarfile.TarInfo(newname); entry.size=len(result); entry.mode=0o600; entry.mtime=m.mtime
-            dest.addfile(entry,io.BytesIO(result)); stats['included']+=1; completed_candidates+=1
+            entry=tarfile.TarInfo(newname); entry.size=result; entry.mode=0o600; entry.mtime=m.mtime
+            with (tmp / (str(ident)+'.output')).open('rb') as stream: dest.addfile(entry,stream)
+            (tmp / (str(ident)+'.output')).unlink(); stats['included']+=1; completed_candidates+=1
             resolved_bytes+=m.size; successful_bytes+=m.size
-            processed_files.append({'file_id':ident,'path':newname,'input_size_bytes':m.size,'output_size_bytes':len(result),'elapsed_seconds':elapsed,'wall_elapsed_seconds':round(wall_elapsed,3),'throughput_mib_per_second':round(m.size/1048576/max(elapsed,0.001),3),'replacements':sum(info['counts'].values()),'status':'completed'})
+            processed_files.append({'file_id':ident,'path':newname,'input_size_bytes':m.size,'output_size_bytes':result,'elapsed_seconds':elapsed,'wall_elapsed_seconds':round(wall_elapsed,3),'throughput_mib_per_second':round(m.size/1048576/max(elapsed,0.001),3),'replacements':sum(info['counts'].values()),'status':'completed','warnings':info.get('warnings',{}), **({'profile_seconds':info.get('profile_seconds',{})} if getattr(args,'profile',False) else {})})
             progress.update(status('File completed'))
             if not progress.tty and (stats['included']==1 or stats['included']%25==0): progress.emit(status('Progress'))
         with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest, Slots(workers,policy['spec'],tmp) as pool:
@@ -486,13 +489,28 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 if excluded(m.name): skipped_file(m,stats['seen'],'excluded_policy',False); progress.update(status('Skipping excluded entry')); continue
                 if not allowed_file(m.name, extensions): skipped_file(m,stats['seen'],'excluded_extension',False); progress.update(status('Skipping out-of-scope file')); continue
                 if m.size>args.max_mib*1024**2: skipped_file(m,stats['seen'],'excluded_size',True); progress.update(status('Skipping excluded entry')); continue
-                data=inp.extractfile(m).read()
-                try: text=data.decode('utf-8')
-                except UnicodeDecodeError: skipped_file(m,stats['seen'],'excluded_binary_or_encoding',True); progress.update(status('Skipping excluded entry')); continue
-                if any(ord(c)<32 and c not in '\t\n\r\f' for c in text): skipped_file(m,stats['seen'],'excluded_binary_or_encoding',True); progress.update(status('Skipping excluded entry')); continue
-                stats['input_bytes']+=len(data)
+                # Validate and spool in bounded chunks; no whole-file input buffer.
+                import codecs
+                decoder=codecs.getincrementaldecoder('utf-8')('strict')
+                input_path=tmp / (str(stats['seen'])+'.input')
+                valid=True
+                try:
+                    with inp.extractfile(m) as source, input_path.open('wb') as staged:
+                        while True:
+                            data=source.read(1024*1024)
+                            text=decoder.decode(data,final=not data)
+                            if re.search(r'[\x00-\x08\x0b\x0e-\x1f]',text):
+                                valid=False; break
+                            if not data: break
+                            staged.write(data)
+                except UnicodeDecodeError: valid=False
+                if not valid:
+                    input_path.unlink()
+                    skipped_file(m,stats['seen'],'excluded_binary_or_encoding',True)
+                    progress.update(status('Skipping excluded entry')); continue
+                stats['input_bytes']+=m.size
                 if stats['input_bytes']>args.max_total_mib*1024**2: raise SafeError('Archive text size limit exceeded')
-                pool.submit(stats['seen'],m,data,auditing,getattr(args,'redaction_report',False))
+                pool.submit(stats['seen'],m,getattr(args,'verify',False),getattr(args,'redaction_report',False))
                 if len(pool.active())>=workers:
                     progress.update(status('Processing files'))
                     consume(dest)
@@ -508,10 +526,10 @@ def process_archive(args, progress, src, out, policy, prefix=''):
         processed_files.sort(key=lambda row:row['file_id'])
         summary={'status': 'completed_with_timeouts' if timeouts else 'completed', 'files':dict(stats),'processed_files':processed_files,'workers':workers,'elapsed_seconds':round(time.monotonic()-archive_start,3),'throughput_mib_per_second':round(successful_bytes/1048576/max(time.monotonic()-archive_start,0.001),3),'matches_by_rule':dict(counts),'review_required':True,**policy['metadata']}
         if auditing:
-            summary['verification']='residuals_found' if residuals else 'no_known_residuals'
-            summary['residual_match_count']=sum(r['after'] for r in residuals)
+            summary['verification']=('residuals_found' if residuals else 'no_known_residuals') if getattr(args,'verify',False) else 'not_requested'
+            summary['residual_match_count']=sum(r['after'] for r in residuals) if getattr(args,'verify',False) else None
             if getattr(args,'redaction_report',False):
-                private_json(Path(str(out)+'.redactions.private.json'),{'method':'standalone_engine_mappings_and_before_after_counts','content_reports_with_mappings':mapping_reports,'missing_or_invalid_mapping_reports_or_entries':mapping_missing,'redactions':[{'rule':k[0],'original':k[1],'replacement':k[2],'occurrences':v} for k,v in sorted(replacement_counts.items())],'values':[{'rule':k[0],'original':k[1],'before':v[0],'after':v[1],'net_reduction':v[0]-v[1]} for k,v in sorted(audit_totals.items()) if v[0]]})
+                private_json(Path(str(out)+'.redactions.private.json'),{'method':'inline_replacement_counts_and_optional_residual_detection','content_reports_with_mappings':mapping_reports,'missing_or_invalid_mapping_reports_or_entries':mapping_missing,'redactions':[{'rule':k[0],'original':k[1],'replacement':k[2],'occurrences':v} for k,v in sorted(replacement_counts.items())],'values':[{'rule':k[0],'original':k[1],'before':None,'replaced':v[0],'after':v[1] if getattr(args,'verify',False) else None,'net_reduction':None} for k,v in sorted(audit_totals.items()) if v[0]]})
             if getattr(args,'verify',False):
                 private_json(Path(str(out)+'.verification.private.json'),{'residuals':residuals,'scope':'included content and final archive paths; configured engine rules only'})
             if residuals and getattr(args,'fail_on_residual',False):
@@ -543,6 +561,7 @@ def main():
     p.add_argument('--show-rules',action='store_true',help='Print effective custom regex rules locally')
     p.add_argument('--discovery-report',metavar='PATH',help='Write private discovery JSON to a new file')
     p.add_argument('--redaction-report',action='store_true',help='Write private before/after counts per known value')
+    p.add_argument('--profile',action='store_true',help='Include per-file rule execution times in report')
     p.add_argument('--verify',action='store_true',help='Write private residual match report')
     p.add_argument('--fail-on-residual',action='store_true',help='Require verification and block archive publication on known residuals')
     p.add_argument('--workers',type=int,default=1,help='Concurrent file workers (1-32; default: 1)')

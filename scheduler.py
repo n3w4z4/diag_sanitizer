@@ -20,9 +20,10 @@ def worker_loop(conn, spec, directory):
             started = time.monotonic()
             base = Path(directory) / str(ident)
             try:
-                data = base.with_suffix('.input').read_bytes()
                 newname = sanitized_path(original)
-                result, info, rows, elapsed = work(data, original, newname, started, auditing, mappings)
+                with base.with_suffix('.input').open('r',encoding='utf-8',newline='') as source, base.with_suffix('.output').open('w',encoding='utf-8',newline='') as destination:
+                    info, rows, elapsed = work(source, destination, original, newname, started, auditing, mappings)
+                result = base.with_suffix('.output').stat().st_size
                 with base.with_suffix('.result').open('wb') as f:
                     pickle.dump((newname, result, info, rows, elapsed), f, protocol=4)
                 conn.send(('ok', ident, time.monotonic()))
@@ -77,10 +78,8 @@ class Slots:
         for slot in self.slots:
             self._close(slot, force=bool(slot['task']))
 
-    def submit(self, ident, member, data, auditing, mappings):
+    def submit(self, ident, member, auditing, mappings):
         slot = next(s for s in self.slots if s['task'] is None)
-        base = self.directory / str(ident)
-        base.with_suffix('.input').write_bytes(data)
         slot['task'] = (ident, member, time.monotonic())
         slot['conn'].send((ident, member.name, auditing, mappings))
 
@@ -104,7 +103,7 @@ class Slots:
                     if returned != ident: raise RuntimeError('Worker response mismatch')
                     if timeout and finished-started >= timeout:
                         s['task'] = None
-                        for suffix in ('.input','.result','.error'):
+                        for suffix in ('.input','.result','.error','.output'):
                             try: base.with_suffix(suffix).unlink()
                             except FileNotFoundError: pass
                         return ident, member, None, finished-started
@@ -122,7 +121,7 @@ class Slots:
                     self._close(s, force=True)
                     # Remove closed slot before spawning so cleanup stays safe on failure.
                     self.slots.pop(index)
-                    for suffix in ('.input','.result','.error'):
+                    for suffix in ('.input','.result','.error','.output'):
                         try: base.with_suffix(suffix).unlink()
                         except FileNotFoundError: pass
                     self.slots.insert(index, self._spawn(number))
