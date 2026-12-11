@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Offline Splunk archive orchestration; all replacements delegated to LogTotal."""
+"""Standalone offline Splunk diagnostic sanitizer."""
+import multiprocessing
 import argparse, collections, gzip, io, ipaddress, json, os, re, shutil, subprocess, tarfile, tempfile, time, sys, threading, traceback
 from pathlib import Path, PurePosixPath
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeout
+from engine import Engine, init_worker, work
+
+def unlink_if_exists(path):
+    try: path.unlink()
+    except FileNotFoundError: pass
 
 DEFAULT_EXTENSIONS = ['.log', '.conf']
 
@@ -120,7 +126,7 @@ def inventory_terms(data, cfg, details=None):
     if details is not None:
         details['domain_candidates']=[{'domain':d,'sources':sorted(sources[d]),'status':('disabled' if not enabled else 'excluded' if covered(d,exclusions) else 'covered_by_configured_domain' if covered(d,manual) else 'discovered' if d in added else 'covered_by_discovered_parent')} for d in sorted(domains)]
         details['inventory_term_sources']={k:sorted(v) for k,v in sorted(term_sources.items())}
-    return terms, added if enabled else set()
+    return terms if cfg.get('inventory_discover_hosts',True) else set(), added if enabled else set()
 
 DEFAULT_INDEX_EXCLUSIONS = frozenset({'main', 'summary', 'history'})
 
@@ -302,7 +308,7 @@ def load_config(path):
     except OSError as e:
         raise SafeError(f'Configuration: cannot read file (errno {e.errno})') from e
     if not isinstance(cfg,dict): raise SafeError('Configuration: expected a JSON object')
-    for k in ('aggressive','inventory_discover_domains'):
+    for k in ('aggressive','inventory_discover_domains','inventory_discover_hosts'):
         if k in cfg and not isinstance(cfg[k],bool): raise SafeError(f'{k}: expected JSON boolean true or false')
     for k in ('rules','sensitive_terms','domains','inventory_hostname_vars','inventory_domain_vars','inventory_domain_exclusions','include_extensions','index_exclusions'):
         if k not in cfg: continue
@@ -351,41 +357,23 @@ def prepare(args, progress, tmp, key_bytes):
     rules=cfg.get('rules',RULES)
     if not isinstance(rules,list) or not rules or not all(isinstance(x,str) for x in rules): raise SafeError('Invalid rule list')
     if not all(isinstance(x,str) and x and '\n' not in x and '\r' not in x for x in terms): raise SafeError('Invalid sensitive literal')
-    cli=shutil.which(args.cli)
-    if not cli: raise SafeError('Local sanitizer CLI not found or not executable; check --cli')
-    extra=tmp/'terms.txt'; custom=tmp/'rules.json'
-    extra.write_text('\n'.join(sorted(terms,key=lambda s:(-len(s),s)))+'\n' if terms else '')
-    custom_rules=([{'id':'internalDomains','label':'Internal DNS','description':'Configured DNS suffixes','mode':'pseudo','token':'HOST','patterns':patterns}] if patterns else [])+validate_custom_rules(cfg.get('custom_rules',[]))
-    custom.write_text(json.dumps(custom_rules))
-    audit_policy=tmp/'audit-policy.json'
-    audit_policy.write_text(json.dumps({'terms':sorted(terms,key=lambda x:(-len(x),x)), 'rules':custom_rules}))
-    audit_command=['node',str(Path(__file__).with_name('audit.js')),str(audit_policy)]
-    auditing=getattr(args,'redaction_report',False) or getattr(args,'verify',False)
-    if custom_rules or auditing:
-        progress.update('Validating JavaScript regex rules', True)
-        try:
-            subprocess.run(audit_command,check=True,capture_output=True,timeout=30)
-        except FileNotFoundError as e:
-            raise SafeError('Node.js executable not found in PATH') from e
-        except subprocess.CalledProcessError as e:
-            m=re.search(rb'^RULE_ERROR (\d+) (\d+) (syntax|empty)$',e.stderr or b'',re.M)
-            if m:
-                i,j=int(m[1]),int(m[2]); reason='invalid JavaScript regex syntax' if m[3]==b'syntax' else 'regex matches an empty string'
-                label=f'custom_rules[{i-int(bool(patterns))}]' if i>=int(bool(patterns)) else 'generated domain rule'
-                raise SafeError(f'{label}.patterns[{j}]: {reason}') from e
-            raise SafeError(f'JavaScript rule validation failed (exit code {e.returncode})') from e
+    if any(r not in RULES for r in rules): raise SafeError('rules: unknown built-in rule')
+    if cfg.get('aggressive'): raise SafeError('aggressive mode is not supported by the standalone engine')
+    custom_rules=validate_custom_rules(cfg.get('custom_rules',[]))
+    for i,rule in enumerate(custom_rules):
+        for j,pattern in enumerate(rule['patterns']):
+            try: compiled=re.compile(pattern)
+            except re.error as e: raise SafeError(f'custom_rules[{i}].patterns[{j}]: invalid Python regex') from e
+            if compiled.search(''): raise SafeError(f'custom_rules[{i}].patterns[{j}]: regex matches empty string')
+    spec={'key':key_bytes.strip().decode('ascii'),'terms':sorted(terms),'domains':effective,'rules':rules,'custom':custom_rules}
     discovery={**details,'discovered_domains':sorted(discovered),'configured_domains':configured,'effective_domains':effective,'excluded_domains':cfg.get('inventory_domain_exclusions',[]),'sensitive_terms':sorted(terms),'index_terms':sorted(indexes),'custom_rules':custom_rules}
-    base=[cli,'--key-file',str(key),'--key-encoding','hex','--rules',','.join(rules),'--quiet','--no-progress']
-    if terms: base+=['--redact-file',str(extra)]
-    if custom_rules: base+=['--rules-file',str(custom)]
-    if cfg.get('aggressive',False): base+=['--aggressive']
-    metadata={'inventory_terms':inventory_count,'index_terms':len(indexes),'sensitive_terms_total':len(terms),'domain_rules':len(patterns),'custom_rules_count':len(custom_rules)-bool(patterns),'rules':rules,'include_extensions':sorted(extensions)}
-    return {'base':base,'extensions':extensions,'metadata':metadata,'path_cache':{},'discovery':discovery,'custom_rules':custom_rules,'audit_command':audit_command}
+    metadata={'inventory_terms':inventory_count,'index_terms':len(indexes),'sensitive_terms_total':len(terms),'domain_rules':len(effective),'custom_rules_count':len(custom_rules),'rules':rules,'include_extensions':sorted(extensions),'engine':'standalone-v0.14'}
+    return {'spec':spec,'engine':Engine(spec),'extensions':extensions,'metadata':metadata,'path_cache':{},'discovery':discovery,'custom_rules':custom_rules}
 
 
 def process_archive(args, progress, src, out, policy, prefix=''):
     report=Path(str(out)+'.json')
-    extensions=policy['extensions']; base=policy['base']
+    extensions=policy['extensions']
     stats=collections.Counter(); counts=collections.Counter(); names=set()
     stats['excluded_timeout'] = 0
     timeouts = []
@@ -420,32 +408,8 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 f'OK {stats["included"]:,} Timeout {stats["excluded_timeout"]:,} Skip {skipped-stats["excluded_timeout"]:,} | {activity}')
     with tempfile.TemporaryDirectory(prefix='.diag-',dir=out.parent) as td:
         tmp=Path(td); archive=tmp/'result.tar.gz'; raw=tmp/'input'; clean=tmp/'output'; rep=tmp/'report.json'
-        def invoke(data, raw, clean, rep):
-            raw.write_bytes(data)
-            clean.unlink(missing_ok=True); rep.unlink(missing_ok=True)
-            r=subprocess.run(base+[str(raw),'-o',str(clean),'--report',str(rep),'--report-format','json'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE if getattr(args,'debug_log',None) else subprocess.DEVNULL,timeout=timeout)
-            if r.returncode or not clean.is_file() or not rep.is_file():
-                raise SafeError(f'SOC Prime processing failed (exit code {r.returncode}); no archive released') from (subprocess.CalledProcessError(r.returncode, 'logtotal-sanitize', stderr=r.stderr) if r.stderr else None)
-            info=json.loads(rep.read_text()); result=clean.read_bytes()
-            rep.unlink(); raw.unlink(); clean.unlink()
-            return result, info
         def sanitize(data):
-            return invoke(data,raw,clean,rep)[0]
-        def worker(data, original, newname, started):
-            with tempfile.TemporaryDirectory(prefix='worker-',dir=tmp) as wd:
-                w=Path(wd); r=w/'input'; c=w/'output'; p=w/'report.json'
-                try:
-                    result, info=invoke(data,r,c,p)
-                except subprocess.TimeoutExpired:
-                    return None, None, [], round(time.monotonic()-started,3)
-                audit_rows=[]
-                if auditing:
-                    for before, after in ((data,result),(original.encode(),newname.encode())):
-                        r.write_bytes(before); c.write_bytes(after)
-                        proc=subprocess.run(policy['audit_command']+[str(r),str(c)],capture_output=True,check=True,timeout=args.timeout or 1800)
-                        audit_rows.extend(json.loads(proc.stdout))
-                        r.unlink(); c.unlink()
-                return result, info, audit_rows, round(time.monotonic()-started,3)
+            return policy['engine'].sanitize(data.decode('utf-8'))[0].encode('utf-8')
         path_cache=policy['path_cache']
         def path_name(name):
             parts=[]
@@ -497,7 +461,7 @@ def process_archive(args, progress, src, out, policy, prefix=''):
             processed_files.append({'path':newname,'input_size_bytes':m.size,'output_size_bytes':len(result),'elapsed_seconds':elapsed,'status':'completed'})
             progress.update(status(f'File completed | In flight: {len(pending)}'))
             if not progress.tty and (stats['included']==1 or stats['included']%25==0): progress.emit(status('Progress'))
-        with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest, ThreadPoolExecutor(max_workers=workers) as pool:
+        with tarfile.open(src,'r|*') as inp, tarfile.open(archive,'w:gz') as dest, ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(policy['spec'],), mp_context=multiprocessing.get_context('spawn')) as pool:
             for m in inp:
                 stats['seen']+=1
                 progress.update(status('Reading archive'))
@@ -515,13 +479,8 @@ def process_archive(args, progress, src, out, policy, prefix=''):
                 stats['input_bytes']+=len(data)
                 if stats['input_bytes']>args.max_total_mib*1024**2: raise SafeError('Archive text size limit exceeded')
                 started=time.monotonic()
-                try:
-                    newname=path_name(m.name)
-                except subprocess.TimeoutExpired:
-                    for temporary in (raw,clean,rep): temporary.unlink(missing_ok=True)
-                    pending.append((m,None,None,round(time.monotonic()-started,3)))
-                else:
-                    pending.append((m,newname,pool.submit(worker,data,m.name,newname,started),None))
+                newname=path_name(m.name)
+                pending.append((m,newname,pool.submit(work,data,m.name,newname,started,auditing,getattr(args,'redaction_report',False)),None))
                 if len(pending)>=workers:
                     progress.update(status(f'Waiting for file | In flight: {len(pending)}'))
                     consume(dest)
@@ -535,9 +494,9 @@ def process_archive(args, progress, src, out, policy, prefix=''):
             summary['verification']='residuals_found' if residuals else 'no_known_residuals'
             summary['residual_match_count']=sum(r['after'] for r in residuals)
             if getattr(args,'redaction_report',False):
-                private_json(Path(str(out)+'.redactions.private.json'),{'method':'upstream_content_mappings_when_available_and_independent_before_after_counts','content_reports_with_mappings':mapping_reports,'missing_or_invalid_mapping_reports_or_entries':mapping_missing,'redactions':[{'rule':k[0],'original':k[1],'replacement':k[2],'occurrences':v} for k,v in sorted(replacement_counts.items())],'values':[{'rule':k[0],'original':k[1],'before':v[0],'after':v[1],'net_reduction':v[0]-v[1]} for k,v in sorted(audit_totals.items()) if v[0]]})
+                private_json(Path(str(out)+'.redactions.private.json'),{'method':'standalone_engine_mappings_and_before_after_counts','content_reports_with_mappings':mapping_reports,'missing_or_invalid_mapping_reports_or_entries':mapping_missing,'redactions':[{'rule':k[0],'original':k[1],'replacement':k[2],'occurrences':v} for k,v in sorted(replacement_counts.items())],'values':[{'rule':k[0],'original':k[1],'before':v[0],'after':v[1],'net_reduction':v[0]-v[1]} for k,v in sorted(audit_totals.items()) if v[0]]})
             if getattr(args,'verify',False):
-                private_json(Path(str(out)+'.verification.private.json'),{'residuals':residuals,'scope':'included content and final archive paths; known literals and custom rules only'})
+                private_json(Path(str(out)+'.verification.private.json'),{'residuals':residuals,'scope':'included content and final archive paths; configured engine rules only'})
             if residuals and getattr(args,'fail_on_residual',False):
                 # No support-safe report or archive is published on verification failure.
                 raise SafeError('Verification found residuals')
@@ -550,12 +509,12 @@ def process_archive(args, progress, src, out, policy, prefix=''):
         # Do not overwrite existing destinations; remove report if archive publication fails.
         with report.open('x') as f: json.dump(summary,f,indent=2)
         try: os.link(archive,out)
-        except BaseException: report.unlink(missing_ok=True); raise
+        except BaseException: unlink_if_exists(report); raise
     progress.emit(status('Finished with timeout exclusions' if timeouts else 'Finished successfully'))
     return summary
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('input',nargs='?'); p.add_argument('output',nargs='?'); p.add_argument('--key-file',required=True); p.add_argument('--config'); p.add_argument('--cli',default='logtotal-sanitize'); p.add_argument('-i','--inventory',action='append',default=[]); p.add_argument('--inventory-json'); p.add_argument('--vault-id',action='append',default=[]); p.add_argument('--max-mib',type=int,default=64); p.add_argument('--max-total-mib',type=int,default=4096); p.add_argument('--max-members',type=int,default=50000); p.add_argument('--timeout',type=int,default=1800,help='Seconds per SOC Prime invocation (default: 1800; 0 disables)')
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('input',nargs='?'); p.add_argument('output',nargs='?'); p.add_argument('--key-file',required=True); p.add_argument('--config'); p.add_argument('-i','--inventory',action='append',default=[]); p.add_argument('--inventory-json'); p.add_argument('--vault-id',action='append',default=[]); p.add_argument('--max-mib',type=int,default=64); p.add_argument('--max-total-mib',type=int,default=4096); p.add_argument('--max-members',type=int,default=50000); p.add_argument('--timeout',type=int,default=0,help='Legacy option; only 0 supported by standalone engine')
     p.add_argument('--indexes-conf', action='append', default=[], metavar='PATH', help='Import index names from indexes.conf or plain btool indexes list output; repeatable')
     p.add_argument('--progress-interval', type=float, default=1, help='Seconds between heartbeat updates (default: 1)'); p.add_argument('--quiet', action='store_true', help='Suppress progress messages on stderr')
     batch=p.add_mutually_exclusive_group()
@@ -579,7 +538,7 @@ def main():
         if a.input or a.output or not a.output_dir: p.error('Batch mode requires --output-dir and no positional arguments')
     elif not a.dry_run and (not a.input or not a.output or a.output_dir): p.error('Provide INPUT OUTPUT or use batch mode')
     if not 0 < a.progress_interval < float('inf'): p.error('--progress-interval must be positive and finite')
-    if a.timeout < 0: p.error('--timeout must be nonnegative')
+    if a.timeout != 0: p.error('Standalone engine does not support per-file timeouts; omit --timeout or use 0')
     if a.inventory and a.inventory_json: p.error('Use inventory or inventory JSON, not both')
     debug=None
     if a.debug_log:

@@ -34,5 +34,6 @@
     "summary",
     "history"
   ],
-  "custom_rules": []
+  "custom_rules": [],
+  "inventory_discover_hosts": true
 }
